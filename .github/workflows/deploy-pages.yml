@@ -1,35 +1,72 @@
 name: Deploy to Cloudflare Pages
 
 on:
-  push:
-    branches:
-      - main
-  workflow_run:
-    workflows:
-      - Upstream Sync
-    types:
-      - completed
+  schedule:
+    # Twice a month (1st and 15th at 04:00 UTC / 12:00 CST)
+    - cron: "0 4 1,15 * *"
   workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: "Force deploy even if _worker.js is unchanged"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: write
+  deployments: write
 
 jobs:
-  deploy:
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+  check-and-deploy:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      deployments: write
     steps:
-      - name: Checkout repository
+      - name: Checkout fork
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Check upstream _worker.js changes and sync code
+        id: sync
+        run: |
+          git remote add upstream https://github.com/cmliu/edgetunnel.git
+          git fetch upstream main
+
+          if git diff --quiet HEAD upstream/main -- _worker.js && [ "${{ inputs.force_deploy }}" != "true" ]; then
+            echo "No changes detected in _worker.js; skipping deployment."
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Sync all non-.github files cleanly from upstream/main without touching workflows
+          git rm -rf --ignore-unmatch . > /dev/null
+          git checkout upstream/main -- .
+          git checkout HEAD -- .github
+          git add -A
+
+          if ! git diff --cached --quiet; then
+            git config user.name "GH Action - Sync & Deploy"
+            git config user.email "action@github.com"
+            git commit -m "chore: sync upstream code for Pages deploy"
+            git push origin main
+          fi
+
+          echo "should_deploy=true" >> "$GITHUB_OUTPUT"
 
       - name: Prepare Pages output directory
+        if: steps.sync.outputs.should_deploy == 'true'
         run: |
           mkdir -p dist
-          cp _worker.js dist/_worker.js
+          find . -maxdepth 1 ! -name '.' ! -name '..' ! -name '.git' ! -name '.github' ! -name '.gitignore' ! -name 'wrangler.toml' ! -name 'dist' -exec cp -r {} dist/ \;
+          ls -la dist
 
       - name: Deploy to Cloudflare Pages
+        if: steps.sync.outputs.should_deploy == 'true'
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy dist --project-name=edgerunner --branch=main --commit-dirty=true
+          command: pages deploy dist --project-name=harbor-notes-7315 --branch=main --commit-dirty=true
